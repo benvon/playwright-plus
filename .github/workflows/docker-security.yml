@@ -29,6 +29,7 @@ jobs:
 
       - name: Check for new versions
         id: check-versions
+        shell: bash
         run: |
           # Get latest 3 Playwright versions
           VERSIONS=$(npm view playwright versions --json | jq -r '.[]' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 3)
@@ -40,7 +41,7 @@ jobs:
           # Check each version against existing security scan tag
           while IFS= read -r version; do
             TAG="security-${version}"
-            if ! docker manifest inspect ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${TAG} >/dev/null 2>&1; then
+            if [[ "$GITHUB_EVENT_NAME" == pull_request ]] || ! docker manifest inspect "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${TAG}" >/dev/null 2>&1; then
               echo "New version for security scan detected: ${TAG}"
               VERSIONS_TO_BUILD+=("${version}")
               HAS_NEW_VERSIONS="true"
@@ -52,13 +53,13 @@ jobs:
           # Output the versions as JSON array for matrix
           if [ ${#VERSIONS_TO_BUILD[@]} -eq 0 ]; then
             echo "No new versions to scan"
-            echo 'matrix={"version":[]}' >> $GITHUB_OUTPUT
+            echo 'matrix={"version":[]}' >> "$GITHUB_OUTPUT"
           else
             # Create a JSON array with properly quoted version strings
             VERSIONS_JSON=$(printf '%s\n' "${VERSIONS_TO_BUILD[@]}" | jq -R -s -c 'split("\n")[:-1]')
-            echo "matrix={\"version\":$VERSIONS_JSON}" >> $GITHUB_OUTPUT
+            echo "matrix={\"version\":$VERSIONS_JSON}" >> "$GITHUB_OUTPUT"
           fi
-          echo "has_new_versions=${HAS_NEW_VERSIONS}" >> $GITHUB_OUTPUT
+          echo "has_new_versions=${HAS_NEW_VERSIONS}" >> "$GITHUB_OUTPUT"
 
       # - name: Set matrix
       #   id: set-matrix
@@ -90,7 +91,7 @@ jobs:
       - name: Generate test tag
         id: test_tag
         run: |
-          echo "tag=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:security-${{ matrix.version }}" >> $GITHUB_OUTPUT
+          echo "tag=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:security-${{ matrix.version }}" >> "$GITHUB_OUTPUT"
 
       # Build image locally for scanning
       - name: Build Docker image
@@ -151,3 +152,20 @@ jobs:
         with:
           image: ${{ steps.test_tag.outputs.tag }}
           config: .container-structure-test.yaml
+
+  docker-security-scan-required:
+    name: Docker Security Scan Required
+    needs: [check-versions, security-scan]
+    if: ${{ always() && github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Require successful version discovery and scans
+        env:
+          DISCOVERY_RESULT: ${{ needs.check-versions.result }}
+          MATRIX_RESULT: ${{ needs.security-scan.result }}
+        run: |
+          if [[ "$DISCOVERY_RESULT" != success || "$MATRIX_RESULT" != success ]]; then
+            echo "Version discovery: $DISCOVERY_RESULT. Security scan matrix: $MATRIX_RESULT."
+            exit 1
+          fi
