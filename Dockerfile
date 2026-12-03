@@ -7,6 +7,8 @@ ARG AZURE_CLI_VERSION=2.70.0-1
 ENV LANG=C.UTF-8
 ENV LC_ALL=C.UTF-8
 ENV PATH="/opt/corepack/bin:${PATH}"
+# Use Corepack's compatible defaults when a project does not specify a version.
+ENV COREPACK_DEFAULT_TO_LATEST=0
 
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
@@ -35,7 +37,7 @@ RUN apt-get update && \
   && \
   rm -rf /var/lib/apt/lists/* && \
   # Install Corepack and its shims away from the base image's package managers.
-  npm install --global --prefix /opt/corepack corepack@0.24.1
+  npm install --global --prefix /opt/corepack corepack@0.34.7
 
 COPY package.json /ms-playwright-agent/package.json
 
