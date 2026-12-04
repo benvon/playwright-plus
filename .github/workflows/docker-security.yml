@@ -134,9 +134,11 @@ jobs:
           output-file: ./hadolint-results.json
 
       - name: Install Dockle
+        shell: bash
         run: |
-          VERSION=$(curl --silent "https://api.github.com/repos/goodwithtech/dockle/releases/latest" | grep '"tag_name":' | sed -E 's/.*"v([^"]+)".*/\1/')
-          curl -L -o dockle.deb "https://github.com/goodwithtech/dockle/releases/download/v${VERSION}/dockle_${VERSION}_Linux-64bit.deb"
+          curl --fail --silent --show-error --location --retry 3 --retry-all-errors \
+            --output dockle.deb https://github.com/goodwithtech/dockle/releases/download/v0.4.15/dockle_0.4.15_Linux-64bit.deb
+          echo '73bfbb421cc01cf26597f7c5a4b3c4d05177448e1e0cdd9408296989ff6dc755  dockle.deb' | sha256sum --check
           sudo dpkg -i dockle.deb
 
       - name: Run Dockle
