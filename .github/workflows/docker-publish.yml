@@ -1,90 +1,37 @@
 name: Docker
 
-# This workflow uses actions that are not certified by GitHub.
-# They are provided by a third-party and are governed by
-# separate terms of service, privacy policy, and support
-# documentation.
-
 on:
-  schedule:
-    - cron: '30 9 * * 0'
-  push:
-    branches: [ "main" ]
-    # Publish semver tags as releases.
-    tags: [ 'v*.*.*' ]
   pull_request:
-    branches: [ "main" ]
-
-env:
-  # Use docker.io for Docker Hub if empty
-  REGISTRY: ghcr.io
-  # github.repository as <account>/<repo>
-  IMAGE_NAME: ${{ github.repository }}
+    branches: [main]
 
 jobs:
-  check-versions:
-    runs-on: ubuntu-latest
-    outputs:
-      matrix: ${{ steps.check-versions.outputs.matrix }}
-      has_new_versions: ${{ steps.check-versions.outputs.has_new_versions }}
-    steps:
-      - name: Log into registry
-        uses: docker/login-action@v4
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Check for new versions
-        id: check-versions
-        shell: bash
-        run: |
-          # Get latest 18 Playwright versions
-          VERSIONS=$(npm view playwright versions --json | jq -r '.[]' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 18)
-          
-          # Initialize arrays for new versions and tags to build
-          VERSIONS_TO_BUILD=()
-          HAS_NEW_VERSIONS="false"
-          
-          # Determine the tag prefix based on the event type
-          if [[ $GITHUB_REF == refs/tags/* ]]; then
-            TAG_PREFIX="${GITHUB_REF#refs/tags/}-"
-          elif [[ $GITHUB_REF == refs/heads/main ]]; then
-            TAG_PREFIX="latest-"
-          else
-            PR_NUMBER=$(echo "$GITHUB_REF" | sed 's/refs\/pull\/\([0-9]*\)\/merge/\1/')
-            TAG_PREFIX="pr-${PR_NUMBER}-"
-          fi
-          
-          # Check each version against existing images
-          while IFS= read -r version; do
-            TAG="${TAG_PREFIX}${version}"
-            if [[ "$GITHUB_EVENT_NAME" == pull_request ]] || ! docker manifest inspect "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${TAG}" >/dev/null 2>&1; then
-              echo "New version/tag combination detected: ${TAG}"
-              VERSIONS_TO_BUILD+=("${version}")
-              HAS_NEW_VERSIONS="true"
-            else
-              echo "Tag already exists: ${TAG}"
-            fi
-          done <<< "$VERSIONS"
-          
-          # Output the versions as JSON array for matrix
-          if [ ${#VERSIONS_TO_BUILD[@]} -eq 0 ]; then
-            echo "No new versions to build"
-            echo "matrix={\"version\":[]}" >> "$GITHUB_OUTPUT"
-          else
-            VERSIONS_JSON=$(printf '%s\n' "${VERSIONS_TO_BUILD[@]}" | jq -R -s -c 'split("\n")[:-1]')
-            echo "matrix={\"version\":$VERSIONS_JSON}" >> "$GITHUB_OUTPUT"
-          fi
-          echo "has_new_versions=${HAS_NEW_VERSIONS}" >> "$GITHUB_OUTPUT"
-
-  build-and-push:
-    needs: check-versions
-    if: needs.check-versions.outputs.has_new_versions == 'true'
+  release-planner-tests:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - run: python3 .github/scripts/test_plan_release.py
+
+  check-versions:
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      matrix: ${{ steps.check-versions.outputs.matrix }}
+    steps:
+      - name: Select Playwright versions for PR validation
+        id: check-versions
+        shell: bash
+        run: |
+          VERSIONS=$(npm view playwright versions --json | jq -r '.[]' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 18)
+          MATRIX=$(printf '%s\n' "$VERSIONS" | jq -R -s -c '{version: (split("\n")[:-1])}')
+          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check-versions
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
     strategy:
       matrix: ${{ fromJson(needs.check-versions.outputs.matrix) }}
 
@@ -95,35 +42,11 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
-      - name: Log into registry
-        uses: docker/login-action@v4
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Generate tag
-        id: tags
-        run: |
-          # For git tags (releases)
-          if [[ $GITHUB_REF == refs/tags/* ]]; then
-            GIT_TAG=${GITHUB_REF#refs/tags/}
-            echo "tags=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${GIT_TAG}-${{ matrix.version }}" >> "$GITHUB_OUTPUT"
-          # For main branch
-          elif [[ $GITHUB_REF == refs/heads/main ]]; then
-            echo "tags=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest-${{ matrix.version }}" >> "$GITHUB_OUTPUT"
-          # For pull requests
-          else
-            PR_NUMBER=$(echo "$GITHUB_REF" | sed 's/refs\/pull\/\([0-9]*\)\/merge/\1/')
-            echo "tags=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:pr-${PR_NUMBER}-${{ matrix.version }}" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Build and push
+      - name: Build test image
         uses: docker/build-push-action@v7.4.0
         with:
           context: .
-          push: ${{ github.event_name != 'pull_request' }}
-          tags: ${{ steps.tags.outputs.tags }}
+          push: false
           cache-from: type=gha
           cache-to: type=gha,mode=max
           build-args: |
@@ -131,17 +54,18 @@ jobs:
 
   docker-build-required:
     name: Docker Build Required
-    needs: [check-versions, build-and-push]
-    if: ${{ always() && github.event_name == 'pull_request' }}
+    needs: [release-planner-tests, check-versions, build]
+    if: ${{ always() }}
     runs-on: ubuntu-latest
     permissions: {}
     steps:
-      - name: Require successful version discovery and builds
+      - name: Require successful release planner tests, version discovery, and builds
         env:
+          PLANNER_RESULT: ${{ needs.release-planner-tests.result }}
           DISCOVERY_RESULT: ${{ needs.check-versions.result }}
-          MATRIX_RESULT: ${{ needs.build-and-push.result }}
+          MATRIX_RESULT: ${{ needs.build.result }}
         run: |
-          if [[ "$DISCOVERY_RESULT" != success || "$MATRIX_RESULT" != success ]]; then
-            echo "Version discovery: $DISCOVERY_RESULT. Build matrix: $MATRIX_RESULT."
+          if [[ "$PLANNER_RESULT" != success || "$DISCOVERY_RESULT" != success || "$MATRIX_RESULT" != success ]]; then
+            echo "Release planner: $PLANNER_RESULT. Version discovery: $DISCOVERY_RESULT. Build matrix: $MATRIX_RESULT."
             exit 1
           fi

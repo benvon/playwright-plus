@@ -1,0 +1,158 @@
+name: Docker Release
+
+on:
+  push:
+    tags: ['plus/v*']
+  schedule:
+    - cron: '30 9 * * 0'
+  workflow_dispatch:
+
+# Serialize publication so retries and newer Plus releases cannot race to update an alias.
+concurrency:
+  group: playwright-plus-publish
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  plan:
+    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.release.outputs.matrix }}
+      revision: ${{ steps.release.outputs.revision }}
+      source: ${{ steps.release.outputs.source }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Select Playwright Plus release and upstream versions
+        id: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAGS=$(git tag --list 'plus/v*' --sort=-version:refname)
+          TAG=$(sed -nE '/^plus\/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/p' <<< "$TAGS" | sed -n '1p')
+          if [[ -z "$TAG" ]]; then
+            echo "Waiting for the first signed Playwright Plus release tag."
+            exit 0
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" != "refs/tags/$TAG" ]]; then
+            echo "A newer Playwright Plus tag exists; skipping this release."
+            exit 0
+          fi
+
+          TAG_REF="refs/tags/$TAG"
+          TAG_OBJECT=$(git rev-parse --verify "$TAG_REF^{tag}")
+          SOURCE=$(git rev-parse --verify "$TAG_REF^{commit}")
+          if ! git merge-base --is-ancestor "$SOURCE" origin/main; then
+            echo "Release tags must point to a commit on main." >&2
+            exit 1
+          fi
+
+          TAGGED_AT=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$TAG_OBJECT" \
+            | jq -er 'select(.verification.verified and .object.type == "commit") | .tagger.date')
+          MATRIX=$(npm view playwright time --json | python3 .github/scripts/plan_release.py "$TAGGED_AT" "$GITHUB_EVENT_NAME")
+          {
+            echo "matrix=$MATRIX"
+            echo "source=$SOURCE"
+            echo "revision=${TAG#plus/v}"
+          } >> "$GITHUB_OUTPUT"
+
+  publish:
+    needs: plan
+    if: needs.plan.outputs.source != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      EXACT_IMAGE: ghcr.io/${{ github.repository }}:${{ matrix.version }}-plus.${{ needs.plan.outputs.revision }}
+      ALIAS_IMAGE: ghcr.io/${{ github.repository }}:latest-${{ matrix.version }}
+      SOURCE: ${{ needs.plan.outputs.source }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.plan.outputs.source }}
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Check whether this exact release exists
+        id: exact
+        shell: bash
+        run: |
+          if OUTPUT=$(docker buildx imagetools inspect "$EXACT_IMAGE" 2>&1); then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          elif [[ "$OUTPUT" == *"not found"* || "$OUTPUT" == *"manifest unknown"* ]]; then
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          else
+            printf '%s\n' "$OUTPUT" >&2
+            exit 1
+          fi
+
+      - name: Build release image locally
+        if: steps.exact.outputs.exists == 'false'
+        uses: docker/build-push-action@v7.4.0
+        with:
+          context: .
+          load: true
+          push: false
+          tags: ${{ env.EXACT_IMAGE }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ needs.plan.outputs.source }}
+            org.opencontainers.image.version=${{ matrix.version }}-plus.${{ needs.plan.outputs.revision }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          build-args: |
+            PLAYWRIGHT_VERSION=${{ matrix.version }}
+
+      - name: Validate release image
+        if: steps.exact.outputs.exists == 'false'
+        uses: plexsystems/container-structure-test-action@v0.3.0
+        with:
+          image: ${{ env.EXACT_IMAGE }}
+          config: .container-structure-test.yaml
+
+      - name: Publish exact release
+        if: steps.exact.outputs.exists == 'false'
+        run: docker push "$EXACT_IMAGE"
+
+      - name: Promote and verify the upstream alias
+        shell: bash
+        run: |
+          # Verify existing releases before a retry can reuse them.
+          if ! docker image inspect "$EXACT_IMAGE" >/dev/null 2>&1; then
+            docker pull "$EXACT_IMAGE"
+          fi
+          REVISION=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$EXACT_IMAGE")
+          if [[ "$REVISION" != "$SOURCE" ]]; then
+            echo "Release image was built from an unexpected source revision." >&2
+            exit 1
+          fi
+
+          EXACT_DIGEST=$(docker buildx imagetools inspect "$EXACT_IMAGE" | awk '/^Digest:/ {print $2}')
+          [[ "$EXACT_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          docker buildx imagetools create --prefer-index=false --tag "$ALIAS_IMAGE" "$IMAGE@$EXACT_DIGEST"
+          ALIAS_DIGEST=$(docker buildx imagetools inspect "$ALIAS_IMAGE" | awk '/^Digest:/ {print $2}')
+          if [[ "$ALIAS_DIGEST" != "$EXACT_DIGEST" ]]; then
+            echo "Upstream alias does not match the published release digest." >&2
+            exit 1
+          fi
+          printf "%s points to %s@%s.\n" "$ALIAS_IMAGE" "$EXACT_IMAGE" "$EXACT_DIGEST" >> "$GITHUB_STEP_SUMMARY"
